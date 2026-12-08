@@ -16,6 +16,7 @@ from typing import Optional, List, Any
 from pathlib import Path
 
 from sqlalchemy import create_engine, MetaData, Table, Column, Integer, String, Text, DateTime, Index
+from sqlalchemy.pool import NullPool
 from sqlalchemy import select, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import func
@@ -56,20 +57,25 @@ class CachingCompletion(CompletionFunctionWrapper):
                 make_versa_openai_completion()
             )
         )
+
+    When using this module with DuckDB, the underlying database file will be locked
+    from when this object is initialized until the close() method is called or the
+    object is garbage-collected. To release the file handle except when actively
+    reading or writing to the cache, pass connection_pooling=False to the constructor.
     """
 
     _metadata = MetaData()
     _cache_table = Table(
         'completion_cache', _metadata,
         Column('id', Integer, primary_key=True, autoincrement=True),
-        Column('cache_key', String, nullable=False, unique=True),
-        Column('model', String, nullable=False),
+        Column('cache_key', String(96), nullable=False, unique=True),
+        Column('model', String(255), nullable=False),
         Column('response_json', Text, nullable=False),
         Column('created_at', DateTime, default=func.now()),
     )
     _index = Index('idx_cache_key', _cache_table.c.cache_key)
 
-    def __init__(self, db_path: str | Path, return_original_usage: bool = False):
+    def __init__(self, db_path: str | Path, return_original_usage: bool = False, connection_pooling: bool = True):
         """
         Initialize the caching wrapper.
 
@@ -91,8 +97,11 @@ class CachingCompletion(CompletionFunctionWrapper):
             return_original_usage: Whether or not to return original token usage counts
                 in responses that are loaded from cache (default is to set the token
                 usage to zero, reflecting the actual cost of the query).
+            connection_pooling: Pass False to disable connection pooling, useful for
+                multiprocessing applications.
         """
         self.return_original_usage = return_original_usage
+        self.db_path = db_path # for logging only
 
         if self._is_connection_string(db_path):
             url = str(db_path)
@@ -101,13 +110,22 @@ class CachingCompletion(CompletionFunctionWrapper):
             self._ensure_db_dir_exists(db_path)
             url = self._filepath_to_url(db_path)
 
-        self.engine = create_engine(url)
+        if connection_pooling:
+            self.engine = create_engine(url)
+        else:
+            self.engine = create_engine(url, poolclass=NullPool)
         # Always create tables if they don't exist (idempotent)
         self._metadata.create_all(self.engine, checkfirst=True)
 
-    def __del__(self):
+    def close(self):
+        """
+        End the database connection, unlocking the underlying file for DuckDB.
+        """
         if hasattr(self, 'engine') and self.engine:
             self.engine.dispose()
+
+    def __del__(self):
+        self.close()
 
     def __call__(self, func: CompletionFunction) -> CompletionFunction:
         """
